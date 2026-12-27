@@ -8,6 +8,7 @@ import {
   getStaticFiles,
   OffthreadVideo,
   Sequence,
+  staticFile,
   useDelayRender,
   useVideoConfig,
   watchStaticFile,
@@ -26,11 +27,22 @@ export const captionedVideoSchema = z.object({
   src: z.string(),
 });
 
+const resolveVideoSrc = (src: string) => {
+  if (
+    src.startsWith("http://") ||
+    src.startsWith("https://") ||
+    src.startsWith("/")
+  ) {
+    return src;
+  }
+  return staticFile(src);
+};
+
 export const calculateCaptionedVideoMetadata: CalculateMetadataFunction<
   z.infer<typeof captionedVideoSchema>
 > = async ({ props }) => {
   const fps = 30;
-  const metadata = await getVideoMetadata(props.src);
+  const metadata = await getVideoMetadata(resolveVideoSrc(props.src));
 
   return {
     fps,
@@ -55,12 +67,13 @@ const SWITCH_CAPTIONS_EVERY_MS = 1200;
 export const CaptionedVideo: React.FC<{
   src: string;
 }> = ({ src }) => {
+  const resolvedSrc = resolveVideoSrc(src);
   const [subtitles, setSubtitles] = useState<Caption[]>([]);
   const { delayRender, continueRender } = useDelayRender();
   const [handle] = useState(() => delayRender());
   const { fps } = useVideoConfig();
 
-  const subtitlesFile = src
+  const subtitlesFile = resolvedSrc
     .replace(/.mp4$/, ".json")
     .replace(/.mkv$/, ".json")
     .replace(/.mov$/, ".json")
@@ -94,7 +107,7 @@ export const CaptionedVideo: React.FC<{
     return () => {
       c.cancel();
     };
-  }, [fetchSubtitles, src, subtitlesFile]);
+  }, [fetchSubtitles, resolvedSrc, subtitlesFile]);
 
   const { pages } = useMemo(() => {
     return createTikTokStyleCaptions({
@@ -110,7 +123,7 @@ export const CaptionedVideo: React.FC<{
           style={{
             objectFit: "cover",
           }}
-          src={src}
+          src={resolvedSrc}
         />
       </AbsoluteFill>
       {pages.map((page, index) => {

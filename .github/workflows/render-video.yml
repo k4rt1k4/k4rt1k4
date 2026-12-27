@@ -1,0 +1,142 @@
+name: Render Remotion Video
+
+on:
+  workflow_dispatch:
+    inputs:
+      video_file:
+        description: "Nama file video di dalam folder public/ (contoh: sample-video.mp4)"
+        required: true
+        default: "sample-video.mp4"
+        type: string
+      generate_subtitles:
+        description: "Buat subtitle otomatis dengan Whisper.cpp jika belum ada file .json"
+        required: false
+        default: true
+        type: boolean
+      force_retranscribe:
+        description: "Buat ulang subtitle meskipun file .json sudah ada"
+        required: false
+        default: false
+        type: boolean
+      whisper_lang:
+        description: "Bahasa audio untuk subtitle"
+        required: false
+        default: "auto"
+        type: choice
+        options:
+          - auto
+          - id
+          - en
+      whisper_model:
+        description: "Model Whisper (base/small lebih cepat, medium lebih akurat)"
+        required: false
+        default: "small"
+        type: choice
+        options:
+          - tiny
+          - base
+          - small
+          - medium
+          - base.en
+          - medium.en
+
+permissions:
+  contents: read
+
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Validate video path and prepare filenames
+        id: paths
+        env:
+          VIDEO_FILE: ${{ inputs.video_file }}
+          WHISPER_LANG: ${{ inputs.whisper_lang }}
+          WHISPER_MODEL: ${{ inputs.whisper_model }}
+        run: |
+          if [[ "$VIDEO_FILE" == *".."* || "$VIDEO_FILE" == /* ]]; then
+            echo "::error::video_file harus berupa path relatif di dalam public/ (tanpa '..' atau '/' di awal)."
+            exit 1
+          fi
+
+          FULL_VIDEO_PATH="public/$VIDEO_FILE"
+          if [[ ! -f "$FULL_VIDEO_PATH" ]]; then
+            echo "::error::File tidak ditemukan: $FULL_VIDEO_PATH"
+            ls -la public/
+            exit 1
+          fi
+
+          EFFECTIVE_MODEL="$WHISPER_MODEL"
+          if [[ "$WHISPER_LANG" != "en" && "$EFFECTIVE_MODEL" == *.en ]]; then
+            EFFECTIVE_MODEL="${EFFECTIVE_MODEL%.en}"
+            echo "Mengganti model ke '$EFFECTIVE_MODEL' agar mendukung bahasa '$WHISPER_LANG'."
+          fi
+
+          BASENAME="$(basename "$VIDEO_FILE")"
+          STEM="${BASENAME%.*}"
+          SUBTITLE_PATH="${FULL_VIDEO_PATH%.*}.json"
+
+          {
+            echo "video_file=$VIDEO_FILE"
+            echo "full_video_path=$FULL_VIDEO_PATH"
+            echo "subtitle_path=$SUBTITLE_PATH"
+            echo "output_path=out/${STEM}-rendered.mp4"
+            echo "artifact_name=${STEM}-rendered"
+            echo "whisper_model=$EFFECTIVE_MODEL"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Cache Whisper.cpp and model
+        if: ${{ inputs.generate_subtitles }}
+        uses: actions/cache@v4
+        with:
+          path: whisper.cpp
+          key: whisper-cpp-v1.6.0-${{ runner.os }}-${{ steps.paths.outputs.whisper_model }}
+          restore-keys: |
+            whisper-cpp-v1.6.0-${{ runner.os }}-
+
+      - name: Generate subtitles with Whisper.cpp
+        if: ${{ inputs.generate_subtitles }}
+        env:
+          FULL_VIDEO_PATH: ${{ steps.paths.outputs.full_video_path }}
+          SUBTITLE_PATH: ${{ steps.paths.outputs.subtitle_path }}
+          FORCE_RETRANSCRIBE: ${{ inputs.force_retranscribe }}
+          WHISPER_LANG: ${{ inputs.whisper_lang }}
+          WHISPER_MODEL: ${{ steps.paths.outputs.whisper_model }}
+        run: |
+          if [[ "$FORCE_RETRANSCRIBE" == "true" && -f "$SUBTITLE_PATH" ]]; then
+            rm -f "$SUBTITLE_PATH"
+          fi
+          node sub.mjs "$FULL_VIDEO_PATH"
+
+      - name: Render video with Remotion
+        env:
+          VIDEO_FILE: ${{ steps.paths.outputs.video_file }}
+          OUTPUT_PATH: ${{ steps.paths.outputs.output_path }}
+        run: |
+          mkdir -p out
+          PROPS_JSON="$(node -e 'console.log(JSON.stringify({ src: process.env.VIDEO_FILE }))')"
+          npx remotion render CaptionedVideo "$OUTPUT_PATH" --props="$PROPS_JSON"
+
+      - name: Upload rendered video artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.paths.outputs.artifact_name }}
+          path: |
+            ${{ steps.paths.outputs.output_path }}
+            ${{ steps.paths.outputs.subtitle_path }}
+          if-no-files-found: error
+          retention-days: 14
